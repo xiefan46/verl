@@ -94,14 +94,14 @@ def _collect_megatron_comms() -> list[tuple[str, int]]:
             continue
 
         if isinstance(attr, dict):
-            items = [(f"{attr_name.lstrip('_')}[{k}]", v) for k, v in attr.items()]
+            items = [(f"{attr_name.lstrip('_')}[{k}]", v) for k, v in sorted(attr.items(), key=lambda kv: str(kv[0]))]
         elif isinstance(attr, list | tuple):
             items = [(f"{attr_name.lstrip('_')}[{i}]", v) for i, v in enumerate(attr)]
         else:
             items = [(attr_name.lstrip("_"), attr)]
 
         for label, pg in items:
-            if pg is None:
+            if pg is None or pg is torch.distributed.group.WORLD:
                 continue
             try:
                 backend = pg._get_backend(device)
@@ -147,7 +147,7 @@ def suspend_via_parallel_state(*, measure_per_comm: bool = False) -> SuspendResu
     result = suspend_batch(handles, measure_per_comm=measure_per_comm)
     if result.success:
         _megatron_suspended = True
-        _megatron_suspended_handles = handles
+        _megatron_suspended_handles = [(c.name, c.handle) for c in result.comms if c.success]
     return result
 
 

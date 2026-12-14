@@ -302,3 +302,87 @@ def test_log_aggregate_summary_handles_mixed_and_empty(caplog):
         )
     assert any("skipped on 1/2 ranks: nccl_too_old" in rec.message for rec in caplog.records)
     assert any("1/1 ranks succeeded, freed 400 MB avg" in rec.message for rec in caplog.records)
+
+
+def test_vllm_ipc_standalone_fails_fast_before_weight_transfer():
+    """STANDALONE pool rejects suspend_nccl_comms before touching rollout servers or syncing weights."""
+    trace: list = []
+    server = _FakeServerHandle(trace)
+    pool = _FakePoolManager(trace, server_handle=server)
+    mgr = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_ipc"),
+        actor_wg=_FakeActorWG(trace),
+        rollout=RolloutPoolHandle(pool, "standalone"),
+        suspend_nccl_comms=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="STANDALONE"):
+            mgr.update_weights(global_steps=1)
+        assert trace == []
+    finally:
+        mgr.close()
+
+
+def test_separate_async_switch_to_trainer_resumes_nccl_comms(monkeypatch):
+    """PPOTrainerSeparateAsync.switch_to_trainer resumes training NCCL comms after disable_pool."""
+    from verl.trainer.ppo.v1 import trainer_separate_async as sep_mod
+    from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
+
+    trace: list = []
+    pool = _FakePoolManager(trace)
+    mgr = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="naive"),
+        actor_wg=_FakeActorWG(trace, inline_suspend=True),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+        suspend_nccl_comms=True,
+    )
+
+    class _FakeLLMServerManager:
+        def __init__(self):
+            self.disable_pool = SimpleNamespace(
+                remote=lambda name: (trace.append(("server_mgr.disable_pool", name)) or "ref")
+            )
+
+    monkeypatch.setattr(sep_mod.ray, "get", lambda ref: ref)
+
+    trainer = object.__new__(PPOTrainerSeparateAsync)
+    trainer._enable_hybrid_replicas = True
+    trainer.llm_server_manager = _FakeLLMServerManager()
+    trainer.checkpoint_manager = mgr
+    trainer.current_mode = HybridEngineMode.ROLLOUT
+
+    try:
+        trainer.switch_to_trainer()
+        assert trace == [("server_mgr.disable_pool", "hybrid"), "actor.resume_nccl"]
+        assert trainer.current_mode == HybridEngineMode.TRAINER
+    finally:
+        mgr.close()
+
+
+def test_partial_suspend_records_only_succeeded_handles(monkeypatch):
+    """suspend_via_parallel_state only records handles that succeeded for subsequent resume."""
+    from verl.utils.distributed.nccl_suspend import CommStat
+    from verl.workers.engine.megatron.utils import nccl_suspend as megatron_nccl
+
+    monkeypatch.setattr(megatron_nccl, "_megatron_suspended", False)
+    monkeypatch.setattr(megatron_nccl, "_megatron_suspended_handles", [])
+    monkeypatch.setattr(megatron_nccl, "is_supported", lambda: True)
+    monkeypatch.setattr(megatron_nccl, "_collect_megatron_comms", lambda: [("TP", 0x1111), ("PP", 0x2222)])
+    monkeypatch.setattr(
+        megatron_nccl,
+        "suspend_batch",
+        lambda handles, measure_per_comm=False: SuspendResult(
+            success=True,
+            freed_mb=256.0,
+            total_ms=5.0,
+            comms=[
+                CommStat(name="TP", handle=0x1111, duration_ms=2.0, success=True),
+                CommStat(name="PP", handle=0x2222, duration_ms=3.0, success=False),
+            ],
+        ),
+    )
+
+    res = megatron_nccl.suspend_via_parallel_state()
+    assert res.success
+    assert megatron_nccl._megatron_suspended is True
+    assert megatron_nccl._megatron_suspended_handles == [("TP", 0x1111)]

@@ -608,6 +608,10 @@ class CheckpointEngineManager:
         results = self.actor_wg.suspend_training_nccl_comms()
         log_aggregate_summary("suspend", results, size_attr="freed_mb", size_verb="freed")
 
+    def resume_training_nccl_comms(self) -> None:
+        """Resume suspended training-side NCCL comms, aggregating to one INFO line."""
+        self._resume_training_nccl_comms()
+
     def _resume_training_nccl_comms(self) -> None:
         """Reverse of ``_suspend_training_nccl_comms``."""
         if not self.suspend_nccl_comms_enabled:
@@ -792,12 +796,13 @@ class CheckpointEngineManager:
         Args:
             global_steps: The global steps of the actor worker group.
         """
+        if self.suspend_nccl_comms_enabled:
+            self._validate_suspend_mode_compat()
+
         # 0. update weights for sync training with colocated actor and rollout
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
-            if self.suspend_nccl_comms_enabled:
-                self._validate_suspend_mode_compat()
             raw_results = await asyncio.gather(
                 *self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
             )

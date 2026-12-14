@@ -381,7 +381,9 @@ class PPOTrainer(ABC):
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
                 rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
-                suspend_nccl_comms=self.config.actor_rollout_ref.actor.suspend_nccl_comms,
+                suspend_nccl_comms=bool(
+                    (self.config.actor_rollout_ref.get("actor") or {}).get("suspend_nccl_comms", False)
+                ),
             )
             logger.info("checkpoint engine manager initialized")
         else:

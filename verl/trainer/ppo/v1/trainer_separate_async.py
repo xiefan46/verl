@@ -203,7 +203,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             actor_wg=self.actor_rollout_wg,
             rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
             suspend_nccl_comms=(
-                not self._enable_hybrid_replicas and self.config.actor_rollout_ref.actor.suspend_nccl_comms
+                not self._enable_hybrid_replicas
+                and bool((self.config.actor_rollout_ref.get("actor") or {}).get("suspend_nccl_comms", False))
             ),
         )
 
@@ -465,4 +466,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         if not self._enable_hybrid_replicas:
             return
         ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
+        if self.checkpoint_manager is not None and hasattr(self.checkpoint_manager, "resume_training_nccl_comms"):
+            self.checkpoint_manager.resume_training_nccl_comms()
         self.current_mode = HybridEngineMode.TRAINER
